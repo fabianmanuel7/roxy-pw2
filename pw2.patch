@@ -1,0 +1,117 @@
+diff --git a/build.gradle.kts b/build.gradle.kts
+index 03710cc..f6ca5bd 100644
+--- a/build.gradle.kts
++++ b/build.gradle.kts
+@@ -28,7 +28,7 @@ plugins {
+ }
+ 
+ group = "net.rasanovum"
+-version = "0.5.0-d-7"
++version = "0.5.0-pw2.9.3.0.1"
+ 
+ val roxyTestWorld = providers.gradleProperty("roxyTestWorld")
+ val roxyGlaJar = providers.gradleProperty("roxyGlaJar").map { file(it) }
+@@ -266,7 +266,7 @@ prism {
+             }
+         }
+         forge {
+-            loaderVersion = "47.4.28"
++            loaderVersion = "47.4.20"
+             dependencies {
+                 modImplementation("maven.modrinth:embeddium:UTbfe5d1")
+                 modRuntimeOnly("maven.modrinth:oculus:iQ1SwGc3")
+@@ -821,7 +821,7 @@ fun Project.configureForgeRoxyTarget(mcVersion: String) {
+             mainClass.set("net.rasanovum.roxy.loader.RoxyMappings")
+             args(mainOutput.classesDirs.singleFile.absolutePath)
+         }
+-        val forgeVersion = if (mcVersion == "1.20.1") "47.4.28" else "43.5.2"
++        val forgeVersion = if (mcVersion == "1.20.1") "47.4.20" else "43.5.2"
+         val namedMinecraft = layout.buildDirectory.file("moddev/artifacts/forge-$mcVersion-$forgeVersion-merged.jar")
+         val hierarchyOutput = layout.buildDirectory.file("roxy-mappings/hierarchy-$mcVersion.txt")
+         val generateHierarchy = tasks.register<JavaExec>("generateRoxyHierarchy") {
+diff --git a/versions/1.20.1/forge/src/main/java/net/rasanovum/roxy/loader/RoxyBytecodeRemapper.java b/versions/1.20.1/forge/src/main/java/net/rasanovum/roxy/loader/RoxyBytecodeRemapper.java
+index 811d10a..66454d2 100644
+--- a/versions/1.20.1/forge/src/main/java/net/rasanovum/roxy/loader/RoxyBytecodeRemapper.java
++++ b/versions/1.20.1/forge/src/main/java/net/rasanovum/roxy/loader/RoxyBytecodeRemapper.java
+@@ -5820,6 +5820,9 @@ public final class RoxyBytecodeRemapper {
+ 
+         @Override
+         public String map(String internalName) {
++            // Radium 0.12.4 in PW2 retains Lithium's pre-CaffeineMC package.
++            if ("net/caffeinemc/mods/lithium/common/world/chunk/LithiumHashPalette".equals(internalName))
++                return "me/jellysquid/mods/lithium/common/world/chunk/LithiumHashPalette";
+             return mappings.mapClass(internalName);
+         }
+ 
+diff --git a/versions/1.20.1/forge/src/main/java/net/rasanovum/roxy/loader/RoxyDependencyLocator.java b/versions/1.20.1/forge/src/main/java/net/rasanovum/roxy/loader/RoxyDependencyLocator.java
+index 9f06d8e..1b4de5b 100644
+--- a/versions/1.20.1/forge/src/main/java/net/rasanovum/roxy/loader/RoxyDependencyLocator.java
++++ b/versions/1.20.1/forge/src/main/java/net/rasanovum/roxy/loader/RoxyDependencyLocator.java
+@@ -107,7 +107,17 @@ public final class RoxyDependencyLocator extends AbstractJarFileDependencyLocato
+             if (zip.getEntry("net/fabricmc/loader/api/FabricLoader.class") != null) return true;
+             return zip.stream().anyMatch(entry -> {
+                 String name = entry.getName().toLowerCase(Locale.ROOT);
+-                return name.startsWith("meta-inf/jars/forgified-fabric-loader-") && name.endsWith("-full.jar");
++                if (name.startsWith("meta-inf/jars/forgified-fabric-loader-") && name.endsWith("-full.jar")) return true;
++                // PW2 TxniLib embeds Fabric API, which embeds its own loader one level deeper.
++                if (name.startsWith("meta-inf/jars/fabric-api-") && name.endsWith(".jar")) {
++                    try (var nested = new java.util.zip.ZipInputStream(zip.getInputStream(entry))) {
++                        for (var part = nested.getNextEntry(); part != null; part = nested.getNextEntry()) {
++                            String child = part.getName().toLowerCase(Locale.ROOT);
++                            if (child.startsWith("meta-inf/jarjar/fabric-loader-") && child.endsWith("-full.jar")) return true;
++                        }
++                    } catch (IOException ignored) { return false; }
++                }
++                return false;
+             });
+         } catch (IOException | RuntimeException ignored) {
+             return false;
+diff --git a/versions/1.20.1/forge/src/main/java/net/rasanovum/roxy/loader/RoxyLocator.java b/versions/1.20.1/forge/src/main/java/net/rasanovum/roxy/loader/RoxyLocator.java
+index fe7c160..13fc7eb 100644
+--- a/versions/1.20.1/forge/src/main/java/net/rasanovum/roxy/loader/RoxyLocator.java
++++ b/versions/1.20.1/forge/src/main/java/net/rasanovum/roxy/loader/RoxyLocator.java
+@@ -39,6 +39,7 @@ public final class RoxyLocator extends net.minecraftforge.fml.loading.moddiscove
+             Path voxy = findVoxyJar();
+             if (voxy == null) RoxyCrashReportHeader.notFound();
+             else {
++                preparePw2(voxy);
+                 RoxyCrashReportHeader.located(voxy);
+                 candidates.add(RoxyFabricModReader.patch(voxy));
+             }
+@@ -157,7 +158,36 @@ public final class RoxyLocator extends net.minecraftforge.fml.loading.moddiscove
+         return paths;
+     }
+ 
++    // PW2: use a private subdirectory to avoid automatic discovery by other loaders.
++    private static Path pw2Voxy() {
++        return net.minecraftforge.fml.loading.FMLPaths.MODSDIR.get().resolve("roxy")
++                .resolve("voxy-0.2.16-beta+1.21.11.jar");
++    }
++
++    private static void preparePw2(Path jar) throws IOException {
++        if (!jar.equals(pw2Voxy())) return;
++        try (var input = Files.newInputStream(jar)) {
++            var digest = java.security.MessageDigest.getInstance("SHA-512");
++            input.transferTo(new java.security.DigestOutputStream(java.io.OutputStream.nullOutputStream(), digest));
++            if (!java.util.HexFormat.of().formatHex(digest.digest()).equals(
++                    "d5159e2e745a9c50f16c67c54303b8a991dc5a1954e5cd7edc235c6f24ad2a045cb493e128717ed4e97352366ae83b03b3d73815342421e631c2a8995c48cccb"))
++                throw new IOException("PW2 requires the original Voxy build H3w2nVdU");
++        } catch (java.security.NoSuchAlgorithmException ex) {
++            throw new IOException(ex);
++        }
++        Path config = net.minecraftforge.fml.loading.FMLPaths.CONFIGDIR.get().resolve("voxy-config.json");
++        try {
++            Files.createDirectories(config.getParent());
++            Files.writeString(config, "{\"enabled\":true,\"enable_rendering\":true,\"ingest_enabled\":true,\"section_render_distance\":4.0,\"service_threads\":2}\n",
++                    java.nio.file.StandardOpenOption.CREATE_NEW);
++        } catch (java.nio.file.FileAlreadyExistsException ignored) {
++            // Preserve player preferences on every subsequent launch.
++        }
++    }
++
+     public static Path findVoxyJar() throws IOException, URISyntaxException {
++        Path pw2 = pw2Voxy();
++        if (Files.isRegularFile(pw2)) return pw2;
+         ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
+         Path patchedFallback = null;
+         Enumeration<URL> urls = classLoader.getResources("fabric.mod.json");
